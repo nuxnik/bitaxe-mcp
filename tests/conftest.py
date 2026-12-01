@@ -11,6 +11,41 @@ import pytest
 # Sample mock response bodies for each endpoint
 # ----------------------------------------------------------------
 
+# Pool slots as returned by AxeOS >= 2.x (passwords are masked in GET info).
+SAMPLE_POOL_PRIMARY = {
+    "id": 0,
+    "stratumProtocol": "SV1",
+    "stratumURL": "old.pool",
+    "stratumPort": 3333,
+    "stratumUser": "old.worker",
+    "stratumPassword": "*****",
+    "stratumSuggestedDifficulty": 1000,
+    "stratumExtranonceSubscribe": False,
+    "stratumTLS": 0,
+    "stratumCert": "x",
+    "stratumDecodeCoinbase": True,
+    "stratumV2ChannelType": "extended",
+    "stratumV2AuthorityPubkey": "",
+    "stratumV2RequireAuth": False,
+}
+
+SAMPLE_POOL_FALLBACK = {
+    "id": 1,
+    "stratumProtocol": "SV1",
+    "stratumURL": "fallback.pool",
+    "stratumPort": 4444,
+    "stratumUser": "fb.worker",
+    "stratumPassword": "*****",
+    "stratumSuggestedDifficulty": 1000,
+    "stratumExtranonceSubscribe": False,
+    "stratumTLS": 0,
+    "stratumCert": "x",
+    "stratumDecodeCoinbase": True,
+    "stratumV2ChannelType": "extended",
+    "stratumV2AuthorityPubkey": "",
+    "stratumV2RequireAuth": False,
+}
+
 SAMPLE_SYSTEM_INFO = {
     "minerId": "test-1234",
     "model": "gamma",
@@ -20,6 +55,9 @@ SAMPLE_SYSTEM_INFO = {
     "fanSpeed": 50,
     "asicTemp": 72,
     "power": 1100,
+    "primaryPoolIndex": 0,
+    "secondaryPoolIndex": 1,
+    "pools": [SAMPLE_POOL_PRIMARY, SAMPLE_POOL_FALLBACK],
 }
 
 SAMPLE_STATS = {
@@ -44,15 +82,23 @@ SAMPLE_WIFI_SCAN = [
 ]
 
 
-def make_response_handler(code: int = 200):
-    """Return a MockTransport handler that responds with *code*-appropriate data."""
+def make_response_handler(code: int = 200, captured: list | None = None, info: dict | None = None):
+    """Return a MockTransport handler that responds with *code*-appropriate data.
+
+    When *captured* is provided, every request is appended to it so tests can
+    assert on the actual wire payload (method, path, body), not just the echo.
+    *info* overrides the ``/api/system/info`` body (e.g. pre-slot firmware
+    responses without ``pools``).
+    """
 
     def handler(request):
+        if captured is not None:
+            captured.append(request)
         path = request.url.path
         method = request.method.upper()
 
         if path == "/api/system/info":
-            body_text = json.dumps(SAMPLE_SYSTEM_INFO)
+            body_text = json.dumps(SAMPLE_SYSTEM_INFO if info is None else info)
         elif path == "/api/system/statistics":
             body_text = json.dumps(SAMPLE_STATS)
         elif path == "/api/system/asic":
@@ -63,6 +109,8 @@ def make_response_handler(code: int = 200):
             body_text = json.dumps({"action": "restart", "status": "ok"})
         elif path == "/api/system/identify":
             body_text = json.dumps({"action": "identify", "status": "ok"})
+        elif path.startswith("/api/system/pools/") and method == "PUT":
+            body_text = json.dumps({"message": "ok"})
         elif path == "/api/system":
             if method == "PATCH":
                 # For PATCH we accept the request but won't inspect body here in the handler;
@@ -118,10 +166,52 @@ def _make_patched_request(transport: httpx.MockTransport):
 
 @pytest.fixture
 def mock_transport(monkeypatch):
-    """Patch bitaxe_mcp.client._http_request so every HTTP call goes through MockTransport with 200s."""
+    """Patch bitaxe_mcp.client._http_request so every HTTP call goes through MockTransport with 200s.
+
+    The returned transport carries a ``captured`` list of httpx.Request objects
+    so tests can assert on the actual wire payload (see ``captured_body``).
+    """
     from bitaxe_mcp import client
 
-    transport = httpx.MockTransport(make_response_handler())
+    captured: list = []
+    transport = httpx.MockTransport(make_response_handler(captured=captured))
+    transport.captured = captured  # type: ignore[attr-defined]
+    monkeypatch.setattr(client, "_http_request", _make_patched_request(transport))
+    return transport
+
+
+@pytest.fixture
+def legacy_info_transport(monkeypatch):
+    """Info response without ``pools`` (pre-slot firmware); captures requests."""
+    from bitaxe_mcp import client
+
+    legacy_info = {
+        k: v for k, v in SAMPLE_SYSTEM_INFO.items()
+        if k not in ("pools", "primaryPoolIndex", "secondaryPoolIndex")
+    }
+    captured: list = []
+    transport = httpx.MockTransport(make_response_handler(captured=captured, info=legacy_info))
+    transport.captured = captured  # type: ignore[attr-defined]
+    monkeypatch.setattr(client, "_http_request", _make_patched_request(transport))
+    return transport
+
+
+@pytest.fixture
+def empty_write_transport(monkeypatch):
+    """Write endpoints answer 200 with an empty text/html body, like real AxeOS."""
+    from bitaxe_mcp import client
+
+    captured: list = []
+    base_handler = make_response_handler()
+
+    def handler(request):
+        captured.append(request)
+        if request.method.upper() in ("PATCH", "PUT", "POST"):
+            return httpx.Response(200, text="", headers={"content-type": "text/html"})
+        return base_handler(request)
+
+    transport = httpx.MockTransport(handler)
+    transport.captured = captured  # type: ignore[attr-defined]
     monkeypatch.setattr(client, "_http_request", _make_patched_request(transport))
     return transport
 

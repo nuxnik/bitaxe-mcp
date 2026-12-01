@@ -21,6 +21,11 @@ def dump(obj):
     return json.dumps(obj, indent=2)
 
 
+def captured_body(transport, index=-1):
+    """Parse the JSON body of a request captured by the mock transport (default: last)."""
+    return json.loads(transport.captured[index].content)
+
+
 # ====================================================================
 # Monitoring tools (status, stats, asic info, wifi scan)
 # ====================================================================
@@ -121,17 +126,29 @@ class TestConfigTools:
 
     @pytest.mark.asyncio
     async def test_set_fan_with_fanspeed(self, mock_transport):
-        """bitaxe_set_fan with fanspeed=75 builds a body of [{"fanspeed": 75}]."""
+        """bitaxe_set_fan with fanspeed=75 sends {"manualFanSpeed": 75} (firmware's writable key)."""
         result = await configure_tools.bitaxe_set_fan("test-miner", fanspeed=75)
-        parsed = json.loads(result)
-        assert parsed["body"] == [{"fanspeed": 75}]
+        assert captured_body(mock_transport) == {"manualFanSpeed": 75}
+        assert json.loads(result)["applied"] == {"manualFanSpeed": 75}
 
     @pytest.mark.asyncio
     async def test_set_fan_with_autofanspeed(self, mock_transport):
-        """bitaxe_set_fan with autofanspeed=True builds a body of [{"autofanspeed": 1}]."""
+        """bitaxe_set_fan with autofanspeed=True sends {"autofanspeed": 1}."""
         result = await configure_tools.bitaxe_set_fan("test-miner", autofanspeed=True)
-        parsed = json.loads(result)
-        assert parsed["body"] == [{"autofanspeed": 1}]
+        assert captured_body(mock_transport) == {"autofanspeed": 1}
+        assert json.loads(result)["applied"] == {"autofanspeed": 1}
+
+    @pytest.mark.asyncio
+    async def test_set_fan_autofanspeed_false_disables(self, mock_transport):
+        """bitaxe_set_fan with autofanspeed=False sends {"autofanspeed": 0}."""
+        await configure_tools.bitaxe_set_fan("test-miner", autofanspeed=False)
+        assert captured_body(mock_transport) == {"autofanspeed": 0}
+
+    @pytest.mark.asyncio
+    async def test_set_fan_both_combined(self, mock_transport):
+        """fanspeed + autofanspeed=False sends both keys in one object."""
+        await configure_tools.bitaxe_set_fan("test-miner", fanspeed=60, autofanspeed=False)
+        assert captured_body(mock_transport) == {"autofanspeed": 0, "manualFanSpeed": 60}
 
     @pytest.mark.asyncio
     async def test_set_fan_neither_raises(self):
@@ -142,16 +159,14 @@ class TestConfigTools:
     @pytest.mark.asyncio
     async def test_set_fan_zero_accepted(self, mock_transport):
         """bitaxe_set_fan accepts fanspeed=0."""
-        result = await configure_tools.bitaxe_set_fan("test-miner", fanspeed=0)
-        parsed = json.loads(result)
-        assert parsed["body"] == [{"fanspeed": 0}]
+        await configure_tools.bitaxe_set_fan("test-miner", fanspeed=0)
+        assert captured_body(mock_transport) == {"manualFanSpeed": 0}
 
     @pytest.mark.asyncio
     async def test_set_fan_100_accepted(self, mock_transport):
         """bitaxe_set_fan accepts fanspeed=100."""
-        result = await configure_tools.bitaxe_set_fan("test-miner", fanspeed=100)
-        parsed = json.loads(result)
-        assert parsed["body"] == [{"fanspeed": 100}]
+        await configure_tools.bitaxe_set_fan("test-miner", fanspeed=100)
+        assert captured_body(mock_transport) == {"manualFanSpeed": 100}
 
     @pytest.mark.asyncio
     async def test_set_fan_minus_one_raises(self):
@@ -175,35 +190,105 @@ class TestConfigTools:
         assert parsed["applied"]["overclockEnabled"] == 1
 
     @pytest.mark.asyncio
-    async def test_set_pool_required_only(self, mock_transport):
-        """bitaxe_set_pool accepts just the required url."""
-        result = await pool_tools.bitaxe_set_pool("test-miner", "stratum+tcp://pool.btc.com")
+    async def test_set_pool_merges_primary_slot(self, mock_transport):
+        """Slot firmware: GET info then PUT the primary slot with merged fields."""
+        result = await pool_tools.bitaxe_set_pool("test-miner", "stratum+tcp://new.pool")
+        reqs = mock_transport.captured
+        assert [r.method for r in reqs] == ["GET", "PUT"]
+        assert reqs[1].url.path == "/api/system/pools/0"
+        body = json.loads(reqs[1].content)
+        assert body["stratumURL"] == "stratum+tcp://new.pool"
+        assert body["stratumPassword"] == "x"  # default, never the masked value
+        assert body["stratumPort"] == 3333  # preserved from the live slot
+        assert body["stratumUser"] == "old.worker"  # preserved from the live slot
+        assert body["stratumProtocol"] == "SV1"
+        assert body["stratumV2ChannelType"] == "extended"  # SV2 fields survive
+        assert body["id"] == 0
+        assert "*****" not in json.dumps(body)
         parsed = json.loads(result)
-        assert parsed["applied"]["url"] == "stratum+tcp://pool.btc.com"
-        assert parsed["applied"]["pass"] == "x"
+        assert parsed["slots"][0]["slot"] == 0
+        assert parsed["slots"][0]["applied"]["stratumURL"] == "stratum+tcp://new.pool"
 
     @pytest.mark.asyncio
-    async def test_set_pool_with_optional_fields(self, mock_transport):
-        """bitaxe_set_pool includes the optional parameters in the body."""
+    async def test_set_pool_overlays_provided_fields(self, mock_transport):
+        """port/user params override the live slot values in the PUT body."""
+        await pool_tools.bitaxe_set_pool(
+            "test-miner",
+            "stratum+tcp://new.pool",
+            port=21496,
+            user="worker1",
+            pass_="secret",
+        )
+        body = captured_body(mock_transport)  # last captured request = the PUT
+        assert body["stratumPort"] == 21496
+        assert body["stratumUser"] == "worker1"
+        assert body["stratumPassword"] == "secret"
+
+    @pytest.mark.asyncio
+    async def test_set_pool_fallback_slot(self, mock_transport):
+        """fallback_* params trigger a second PUT against the fallback slot."""
+        await pool_tools.bitaxe_set_pool(
+            "test-miner",
+            "stratum+tcp://new.pool",
+            fallback_url="stratum+tcp://fb2.pool",
+        )
+        reqs = mock_transport.captured
+        assert [r.method for r in reqs] == ["GET", "PUT", "PUT"]
+        assert reqs[2].url.path == "/api/system/pools/1"
+        body = json.loads(reqs[2].content)
+        assert body["stratumURL"] == "stratum+tcp://fb2.pool"
+        assert body["stratumPort"] == 4444  # preserved from the fallback slot
+
+    @pytest.mark.asyncio
+    async def test_set_pool_no_fallback_put_when_not_requested(self, mock_transport):
+        """Without fallback params only the primary slot is written."""
+        await pool_tools.bitaxe_set_pool("test-miner", "stratum+tcp://new.pool", port=1)
+        assert [r.method for r in mock_transport.captured] == ["GET", "PUT"]
+
+    @pytest.mark.asyncio
+    async def test_set_pool_legacy_firmware_uses_patch(self, legacy_info_transport):
+        """Pre-slot firmware (no pools in info): legacy camelCase keys via PATCH."""
         result = await pool_tools.bitaxe_set_pool(
             "test-miner",
-            "stratum+tcp://pool.btc.com",
-            port=3333,
-            user="worker1",
-            fallback_url="stratum+tcp://fallback.com",
+            "stratum+tcp://old.fw.pool",
+            port=21496,
+            fallback_url="stratum+tcp://fb.pool",
         )
-        parsed = json.loads(result)
-        assert parsed["applied"]["url"] == "stratum+tcp://pool.btc.com"
-        assert parsed["applied"]["port"] == 3333
-        assert parsed["applied"]["user"] == "worker1"
-        assert parsed["applied"]["fallbackurl"] == "stratum+tcp://fallback.com"
+        reqs = legacy_info_transport.captured
+        assert [r.method for r in reqs] == ["GET", "PATCH"]
+        body = json.loads(reqs[1].content)
+        assert body == {
+            "stratumURL": "stratum+tcp://old.fw.pool",
+            "stratumPassword": "x",
+            "stratumPort": 21496,
+            "fallbackStratumURL": "stratum+tcp://fb.pool",
+        }
+        assert json.loads(result)["applied"]["stratumURL"] == "stratum+tcp://old.fw.pool"
+
+
+class TestEmptyWriteResponses:
+    """AxeOS answers successful writes with 200 and an empty body."""
 
     @pytest.mark.asyncio
-    async def test_set_pool_default_pass_is_x(self, mock_transport):
-        """bitaxe_set_pool defaults pass to 'x'."""
-        result = await pool_tools.bitaxe_set_pool("test-miner", "stratum+tcp://pool.btc.com")
+    async def test_set_fan_empty_patch_body(self, empty_write_transport):
+        """A 200 with zero-length body yields "response": {} instead of crashing."""
+        result = await configure_tools.bitaxe_set_fan("test-miner", fanspeed=42)
         parsed = json.loads(result)
-        assert parsed["applied"]["pass"] == "x"
+        assert parsed["applied"] == {"manualFanSpeed": 42}
+        assert parsed["response"] == {}
+
+    @pytest.mark.asyncio
+    async def test_configure_empty_patch_body(self, empty_write_transport):
+        """bitaxe_configure tolerates the empty PATCH body."""
+        result = await configure_tools.bitaxe_configure("test-miner", {"temptarget": 66})
+        assert json.loads(result)["response"] == {}
+
+    @pytest.mark.asyncio
+    async def test_set_pool_empty_put_body(self, empty_write_transport):
+        """Slot PUT with an empty body is tolerated."""
+        result = await pool_tools.bitaxe_set_pool("test-miner", "stratum+tcp://new.pool")
+        parsed = json.loads(result)
+        assert parsed["slots"][0]["response"] == {}
 
 
 # ====================================================================

@@ -16,6 +16,21 @@ def _format_json(data) -> str:
     return json.dumps(data, indent=2, ensure_ascii=False)
 
 
+def _response_json(resp: httpx.Response):
+    """Parse a write-endpoint response body tolerantly.
+
+    AxeOS answers successful writes (e.g. ``PATCH /api/system``) with an empty
+    ``text/html`` body, so strict ``resp.json()`` would raise on a 2xx.
+    Returns ``{}`` for empty bodies and ``{"raw": text}`` for non-JSON bodies.
+    """
+    if not resp.content:
+        return {}
+    try:
+        return resp.json()
+    except ValueError:
+        return {"raw": resp.text}
+
+
 async def _http_request(method: str, miner: str, path: str, **kwargs) -> httpx.Response:
     ip = cfg.get_miner_ip(miner)
     url = f"http://{ip}{path}"

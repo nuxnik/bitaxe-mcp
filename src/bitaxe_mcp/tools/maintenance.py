@@ -16,7 +16,7 @@ async def bitaxe_restart(miner: str) -> str:
     """
     resp = await client._http_request("post", miner, "/api/system/restart")
     resp.raise_for_status()
-    return client._format_json({"action": "restart", "response": resp.json()})
+    return client._format_json({"action": "restart", "response": client._response_json(resp)})
 
 
 @mcp.tool()
@@ -28,7 +28,7 @@ async def bitaxe_identify(miner: str) -> str:
     """
     resp = await client._http_request("post", miner, "/api/system/identify")
     resp.raise_for_status()
-    return client._format_json({"action": "identify", "response": resp.json()})
+    return client._format_json({"action": "identify", "response": client._response_json(resp)})
 
 
 @mcp.tool()

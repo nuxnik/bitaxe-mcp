@@ -61,7 +61,7 @@ async def bitaxe_configure(
     """
     resp = await client._http_request("patch", miner, "/api/system", json=settings)
     resp.raise_for_status()
-    return client._format_json({"applied": settings, "response": resp.json()})
+    return client._format_json({"applied": settings, "response": client._response_json(resp)})
 
 
 @mcp.tool()
@@ -75,20 +75,27 @@ async def bitaxe_set_fan(
     Args:
         miner: the name of the miner to change the fan config of
         fanspeed: The percentage of the speed the fan should run - from 0 to 100
-        autofanspeed: Whether the auto fan speed should be turned on or off.
+            (sent as the firmware's writable ``manualFanSpeed`` key)
+        autofanspeed: True enables automatic fan control, False disables it.
+            May be combined with *fanspeed* (e.g. autofanspeed=False with
+            fanspeed=60 switches to manual mode at 60%).
+
+    At least one of *fanspeed* or *autofanspeed* must be provided.
     """
     if fanspeed is not None and not (0 <= fanspeed <= 100):
         raise ValueError("fanspeed must be 0 to 100")
-    body: list = []
-    if autofanspeed is True:
-        body.append({"autofanspeed": 1})
-    elif fanspeed is not None:
-        body.append({"fanspeed": fanspeed})
-    else:
+    body: dict = {}
+    if autofanspeed is not None:
+        body["autofanspeed"] = 1 if autofanspeed else 0
+    if fanspeed is not None:
+        # The firmware's writable key is manualFanSpeed; the read-only status
+        # key fanspeed is silently ignored on PATCH (live-proven on v2.15.4).
+        body["manualFanSpeed"] = fanspeed
+    if not body:
         raise ValueError("Provide at least one of: fanspeed, autofanspeed")
     resp = await client._http_request("patch", miner, "/api/system", json=body)
     resp.raise_for_status()
-    return client._format_json({"body": body, "response": resp.json()})
+    return client._format_json({"applied": body, "response": client._response_json(resp)})
 
 
 @mcp.tool()
@@ -112,4 +119,4 @@ async def bitaxe_set_frequency(
     }
     resp = await client._http_request("patch", miner, "/api/system", json=body)
     resp.raise_for_status()
-    return client._format_json({"applied": body, "response": resp.json()})
+    return client._format_json({"applied": body, "response": client._response_json(resp)})
